@@ -7,11 +7,18 @@ import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { useGlobalRealtime } from '@/hooks/useGlobalRealtime';
 import { queryClient } from '@/lib/queryClient';
 import { AuthProvider, useAuth } from '@/providers/AuthProvider';
 import { colors } from '@/theme';
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
+
+/** Pont léger qui maintient l'abonnement Realtime global tant que la session est authentifiée. */
+function RealtimeBridge() {
+  useGlobalRealtime();
+  return null;
+}
 
 /**
  * Garde de navigation (Stack.Protected) :
@@ -37,27 +44,30 @@ function RootNavigator() {
   const inMainApp = authenticated && !needsPostSignUpSetup;
 
   return (
-    <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background }, animation: 'fade' }}>
-      <Stack.Screen name="index" />
-      <Stack.Protected guard={!onboardingDone && !authenticated}>
-        <Stack.Screen name="(onboarding)" />
-      </Stack.Protected>
-      <Stack.Protected guard={onboardingDone && !authenticated}>
-        <Stack.Screen name="(auth)" />
-      </Stack.Protected>
-      <Stack.Protected guard={inSetup}>
-        <Stack.Screen name="(setup)" />
-      </Stack.Protected>
-      <Stack.Protected guard={inMainApp}>
-        <Stack.Screen name="(tabs)" />
-        <Stack.Screen name="profile" options={{ animation: 'slide_from_right' }} />
-        <Stack.Screen name="projects" options={{ animation: 'slide_from_right' }} />
-        <Stack.Screen name="friends" options={{ animation: 'slide_from_right' }} />
-      </Stack.Protected>
-      <Stack.Protected guard={authenticated}>
-        <Stack.Screen name="gear" options={{ animation: 'slide_from_right' }} />
-      </Stack.Protected>
-    </Stack>
+    <>
+      {authenticated ? <RealtimeBridge /> : null}
+      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background }, animation: 'fade' }}>
+        <Stack.Screen name="index" />
+        <Stack.Protected guard={!onboardingDone && !authenticated}>
+          <Stack.Screen name="(onboarding)" />
+        </Stack.Protected>
+        <Stack.Protected guard={onboardingDone && !authenticated}>
+          <Stack.Screen name="(auth)" />
+        </Stack.Protected>
+        <Stack.Protected guard={inSetup}>
+          <Stack.Screen name="(setup)" />
+        </Stack.Protected>
+        <Stack.Protected guard={inMainApp}>
+          <Stack.Screen name="(tabs)" />
+          <Stack.Screen name="profile" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="projects" options={{ animation: 'slide_from_right' }} />
+          <Stack.Screen name="friends" options={{ animation: 'slide_from_right' }} />
+        </Stack.Protected>
+        <Stack.Protected guard={authenticated}>
+          <Stack.Screen name="gear" options={{ animation: 'slide_from_right' }} />
+        </Stack.Protected>
+      </Stack>
+    </>
   );
 }
 

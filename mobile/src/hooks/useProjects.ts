@@ -1,11 +1,12 @@
 import type { QueryData } from '@supabase/supabase-js';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect } from 'react';
 
 import { DataError, unwrap, unwrapList, unwrapMaybe } from '@/lib/errors';
 import { qk } from '@/lib/queryKeys';
 import { todayIsoDate, upcomingWeekendFrench, parseUserDateInput } from '@/lib/projectDates';
 import { supabase } from '@/lib/supabase';
-import { summarizeForecasts, type WeatherSummary } from '@/lib/weather';
+import { isWithinWeatherWindow, summarizeForecasts, type WeatherSummary } from '@/lib/weather';
 import { useUserId } from '@/providers/AuthProvider';
 import type {
   ItemScope,
@@ -325,6 +326,27 @@ export type CreateProjectInput = {
   invitedFriendIds?: string[];
 };
 
+function triggerWeatherRefreshInBackground(
+  qc: ReturnType<typeof useQueryClient>,
+  userId: string | null,
+  project: Pick<Project, 'id' | 'location_name' | 'start_date' | 'end_date' | 'status'>,
+) {
+  if (!userId) return;
+  if (project.status === 'completed' || project.status === 'cancelled') return;
+  if (!project.location_name?.trim()) return;
+  if (!isWithinWeatherWindow(project.start_date, project.end_date)) return;
+
+  void supabase.functions
+    .invoke<RefreshWeatherPayload>('fetch-project-weather', { body: { projectId: project.id } })
+    .then(({ data, error }) => {
+      if (!error && data?.updated !== false) {
+        void qc.invalidateQueries({ queryKey: qk.projectDetail(userId, project.id) });
+        void qc.invalidateQueries({ queryKey: qk.projectList(userId) });
+      }
+    })
+    .catch(() => undefined);
+}
+
 /**
  * Crée un projet. Le trigger SQL `trg_handle_new_project` inscrit automatiquement le créateur
  * comme `owner` / `accepted` dans `project_members` avec sa capacité de portage par défaut.
@@ -390,8 +412,10 @@ export function useCreateProject() {
 
       return created;
     },
-    onSuccess: () => {
+    onSuccess: (created) => {
       void qc.invalidateQueries({ queryKey: qk.projects(userId) });
+      // Pré-charge la météo en arrière-plan sans bloquer la redirection vers /projects/[id].
+      triggerWeatherRefreshInBackground(qc, userId, created);
     },
   });
 }
@@ -408,11 +432,33 @@ export function useUpdateProject() {
   return useMutation({
     mutationFn: ({ projectId, patch }: { projectId: string; patch: ProjectPatch }): Promise<Project> => {
       requireUserId(userId);
-      return unwrap(supabase.from('projects').update(patch).eq('id', projectId).select('*').single());
+      const cached = qc.getQueryData<ProjectDetailData>(qk.projectDetail(userId, projectId))?.project;
+      const payload: TablesUpdate<'projects'> = { ...patch };
+
+      // Si le lieu change, on remet à zéro les anciennes coordonnées pour forcer un re-géocodage.
+      if (patch.location_name !== undefined) {
+        const prevLoc = cached?.location_name?.trim() || null;
+        const nextLoc = patch.location_name?.trim() || null;
+        if (!cached || prevLoc !== nextLoc) {
+          payload.latitude = null;
+          payload.longitude = null;
+        }
+      }
+
+      return unwrap(supabase.from('projects').update(payload).eq('id', projectId).select('*').single());
     },
-    onSuccess: (_row, { projectId }) => {
+    onSuccess: (updated, { projectId, patch }) => {
       void qc.invalidateQueries({ queryKey: qk.projectDetail(userId, projectId) });
       void qc.invalidateQueries({ queryKey: qk.projectList(userId) });
+
+      const weatherFieldsTouched =
+        patch.location_name !== undefined ||
+        patch.max_altitude_m !== undefined ||
+        patch.start_date !== undefined ||
+        patch.end_date !== undefined;
+      if (weatherFieldsTouched) {
+        triggerWeatherRefreshInBackground(qc, userId, updated);
+      }
     },
   });
 }
@@ -676,11 +722,40 @@ export function useAssignProjectItem() {
 
 export type RefreshWeatherPayload = {
   updated: boolean;
+  reason?: string;
   message?: string;
+  error?: string;
   forecasts?: ProjectWeatherForecast[];
 };
 
 export type RefreshWeatherResult = { updated: boolean; message: string };
+
+async function extractFunctionErrorMessage(error: unknown): Promise<string> {
+  if (error && typeof error === 'object') {
+    const ctx = (error as { context?: unknown }).context;
+    if (ctx && typeof ctx === 'object' && 'status' in ctx) {
+      const response = ctx as Response;
+      if (response.status === 404) {
+        return 'Service météo Open-Meteo non encore déployé sur cet environnement.';
+      }
+      try {
+        const body = (await response.clone().json()) as { message?: string; error?: string };
+        if (body.message) return body.message;
+        if (body.error) return body.error;
+      } catch {
+        // Réponse non-JSON : on retombe sur le code HTTP.
+      }
+      if (response.status === 401 || response.status === 403) {
+        return 'Session expirée ou accès refusé pour actualiser la météo.';
+      }
+    }
+    const name = (error as { name?: string }).name;
+    if (name === 'FunctionsFetchError' || name === 'FunctionsRelayError') {
+      return 'Impossible de joindre le service météo (vérifiez la connexion ou le déploiement de la fonction).';
+    }
+  }
+  return 'Actualisation météo impossible pour le moment. Réessayez plus tard.';
+}
 
 export function useRefreshProjectWeather() {
   const userId = useUserId();
@@ -695,13 +770,12 @@ export function useRefreshProjectWeather() {
       if (error) {
         return {
           updated: false,
-          message:
-            'Service météo Open-Meteo non encore déployé sur cet environnement — vos règles de froid restent actives.',
+          message: await extractFunctionErrorMessage(error),
         };
       }
       return {
         updated: data?.updated ?? true,
-        message: data?.message ?? 'Prévisions météo mises à jour ✓',
+        message: data?.message ?? data?.error ?? 'Prévisions météo mises à jour ✓',
       };
     },
     onSuccess: (res, projectId) => {
@@ -711,4 +785,57 @@ export function useRefreshProjectWeather() {
       }
     },
   });
+}
+
+// --- 7. Abonnement Temps Réel sur une Fiche Projet -----------------------------------------------
+
+/**
+ * Écoute les changements `postgres_changes` de la fiche projet ouverte
+ * (`project_items`, `project_item_assignments`, `project_members`, `project_weather_forecasts`)
+ * et invalide le cache TanStack Query du projet (détail + liste) avec un anti-rebond de 150 ms.
+ */
+export function useProjectRealtime(projectId: string | undefined) {
+  const userId = useUserId();
+  const qc = useQueryClient();
+
+  useEffect(() => {
+    if (!userId || !projectId) return;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void qc.invalidateQueries({ queryKey: qk.projectDetail(userId, projectId) });
+        void qc.invalidateQueries({ queryKey: qk.projectList(userId) });
+      }, 150);
+    };
+
+    const channelName = `project:${projectId}`;
+    const filter = `project_id=eq.${projectId}`;
+    const channel = supabase
+      .channel(channelName)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_items', filter }, scheduleRefresh)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'project_item_assignments', filter },
+        scheduleRefresh,
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_members', filter }, scheduleRefresh)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'project_weather_forecasts', filter },
+        scheduleRefresh,
+      )
+      .subscribe((status, err) => {
+        if (__DEV__ && (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT')) {
+          console.warn(`[Realtime] ${channelName} → ${status}`, err ?? '');
+        }
+      });
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      void supabase.removeChannel(channel);
+    };
+  }, [userId, projectId, qc]);
 }

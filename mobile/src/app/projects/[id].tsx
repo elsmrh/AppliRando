@@ -25,7 +25,7 @@ import {
   Wind,
   X,
 } from 'lucide-react-native';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   ImageBackground,
@@ -59,6 +59,7 @@ import {
   useDuplicateProject,
   useInviteProjectMember,
   useProjectDetail,
+  useProjectRealtime,
   useRefreshProjectWeather,
   useRemoveProjectItem,
   useToggleProjectItem,
@@ -85,6 +86,7 @@ import {
   buildPersonalizedWeatherAdvice,
   evaluateTriggeredRules,
   isItemWeatherRecommended,
+  shouldAutoFetchWeather,
   summarizeForecasts,
 } from '@/lib/weather';
 import { resolveWeatherTheme, type WeatherVariant } from '@/lib/weatherTheme';
@@ -118,6 +120,7 @@ export default function ProjectDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  useProjectRealtime(id);
   const detail = useProjectDetail(id);
 
   const goBack = () => {
@@ -206,6 +209,18 @@ function ProjectDetailContent({
     () => buildPersonalizedWeatherAdvice(weatherSummary, triggeredRules, coldOffsetC, project.max_altitude_m),
     [weatherSummary, triggeredRules, coldOffsetC, project.max_altitude_m],
   );
+
+  // Cache intelligent (TTL 3 h) : déclenche au plus une fois par ouverture de fiche si vide ou périmé.
+  const autoFetchedProjectRef = useRef<string | null>(null);
+  const autoWeatherEligible = shouldAutoFetchWeather(project, forecasts.length);
+  const { mutate: triggerWeatherRefresh } = refreshWeather;
+
+  useEffect(() => {
+    if (!autoWeatherEligible) return;
+    if (autoFetchedProjectRef.current === project.id) return;
+    autoFetchedProjectRef.current = project.id;
+    triggerWeatherRefresh(project.id);
+  }, [autoWeatherEligible, project.id, triggerWeatherRefresh]);
 
   // Règles météo déclenchées dont la catégorie n'est pas encore couverte dans le projet.
   const missingRuleSuggestions = useMemo(() => {
@@ -553,26 +568,37 @@ function ProjectDetailContent({
                     <WeatherHeroIcon variant={weatherTheme.variant} isDarkBg={isDarkWeather} />
 
                     <View className="items-center">
-                      <Text
-                        className="text-[36px] font-extrabold leading-[42px] tabular-nums"
-                        style={heroTextStyle}
-                      >
-                        {weatherSummary && weatherSummary.minTempC !== null
-                          ? `${Math.round(weatherSummary.minTempC)}°C`
-                          : '--°C'}
-                        {' / '}
-                        {weatherSummary && weatherSummary.maxTempC !== null
-                          ? `${Math.round(weatherSummary.maxTempC)}°C`
-                          : '--°C'}
-                      </Text>
-                      <View className="w-full flex-row justify-around px-2">
-                        <Text className="text-caption font-semibold" style={subHeroTextStyle}>
-                          min
-                        </Text>
-                        <Text className="text-caption font-semibold" style={subHeroTextStyle}>
-                          max
-                        </Text>
-                      </View>
+                      {!weatherSummary && refreshWeather.isPending ? (
+                        <View className="flex-row items-center gap-2 py-2">
+                          <ActivityIndicator size="small" color={isDarkWeather ? '#FFFFFF' : palette.forest[700]} />
+                          <Text className="text-body font-bold" style={heroTextStyle}>
+                            Récupération météo...
+                          </Text>
+                        </View>
+                      ) : (
+                        <>
+                          <Text
+                            className="text-[36px] font-extrabold leading-[42px] tabular-nums"
+                            style={heroTextStyle}
+                          >
+                            {weatherSummary && weatherSummary.minTempC !== null
+                              ? `${Math.round(weatherSummary.minTempC)}°C`
+                              : '--°C'}
+                            {' / '}
+                            {weatherSummary && weatherSummary.maxTempC !== null
+                              ? `${Math.round(weatherSummary.maxTempC)}°C`
+                              : '--°C'}
+                          </Text>
+                          <View className="w-full flex-row justify-around px-2">
+                            <Text className="text-caption font-semibold" style={subHeroTextStyle}>
+                              min
+                            </Text>
+                            <Text className="text-caption font-semibold" style={subHeroTextStyle}>
+                              max
+                            </Text>
+                          </View>
+                        </>
+                      )}
                     </View>
                   </View>
 
@@ -949,9 +975,14 @@ function ProjectDetailContent({
         visible={inviteOpen}
         title="Inviter sur cette sortie"
         icon={UserPlus}
-        confirmLabel="Fermer"
-        cancelLabel={null}
-        onConfirm={() => setInviteOpen(false)}
+        confirmLabel={invitableFriends.length > 0 ? 'Fermer' : 'Gérer mes amis'}
+        cancelLabel={invitableFriends.length > 0 ? null : 'Fermer'}
+        onConfirm={() => {
+          setInviteOpen(false);
+          if (invitableFriends.length === 0) {
+            router.push('/amis');
+          }
+        }}
         onCancel={() => setInviteOpen(false)}
       >
         {invitableFriends.length > 0 ? (

@@ -3,6 +3,9 @@ mobile/.env.local
 **/.env*.local
 .env
 
+# Supabase CLI (cache local temporaire)
+**/supabase/.temp/
+
 # Dépendances
 node_modules/
 

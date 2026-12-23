@@ -1,10 +1,11 @@
 // Supabase Edge Function (Deno) — `fetch-project-weather`
 // Géocode le lieu d'un projet si besoin via Open-Meteo Geocoding, récupère les prévisions
-// journalières Open-Meteo Forecast et met à jour `project_weather_forecasts` via service_role.
+// journalières Open-Meteo Forecast ajustées à l'altitude (`max_altitude_m` + `models=best_match`)
+// et met à jour `project_weather_forecasts` via service_role.
 
 import { createClient } from 'npm:@supabase/supabase-js@2';
 
-const CORS_HEADERS = {
+const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -24,6 +25,7 @@ type GeocodingResult = {
 };
 
 type OpenMeteoDailyResponse = {
+  elevation?: number;
   daily?: {
     time?: string[];
     temperature_2m_min?: (number | null)[];
@@ -44,7 +46,7 @@ type OpenMeteoDailyResponse = {
 function jsonResponse(body: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' },
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
   });
 }
 
@@ -71,18 +73,29 @@ async function geocodeLocation(rawLocation: string): Promise<{ latitude: number;
   return null;
 }
 
+function todayUtcMiddayMs(): number {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0);
+}
+
+function addDaysFromTodayIso(offsetDays: number): string {
+  const d = new Date(todayUtcMiddayMs() + offsetDays * 86_400_000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 function diffDaysFromTodayUtc(isoDate: string): number {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
   if (!m) return 0;
   const target = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
-  const now = new Date();
-  const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0);
-  return Math.round((target - today) / 86_400_000);
+  return Math.round((target - todayUtcMiddayMs()) / 86_400_000);
 }
 
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: CORS_HEADERS });
+    return new Response('ok', { status: 200, headers: corsHeaders });
   }
 
   try {
@@ -117,7 +130,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: project, error: projectErr } = await userClient
       .from('projects')
-      .select('id, location_name, latitude, longitude, start_date, end_date')
+      .select('id, location_name, latitude, longitude, max_altitude_m, start_date, end_date')
       .eq('id', projectId)
       .maybeSingle();
 
@@ -125,7 +138,33 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Projet introuvable ou accès non autorisé.' }, 403);
     }
 
-    // 2. Résolution des coordonnées GPS (existantes ou géocodage Open-Meteo).
+    // 2. Vérification de la fenêtre Open-Meteo (sorties passées ou > J+16).
+    const daysUntilStart = diffDaysFromTodayUtc(project.start_date);
+    const daysUntilEnd = diffDaysFromTodayUtc(project.end_date);
+
+    if (daysUntilEnd < 0) {
+      return jsonResponse({
+        updated: false,
+        reason: 'past_trip',
+        forecasts: [],
+        message: 'Cette sortie est passée : les prévisions Open-Meteo ne couvrent que les sorties à venir.',
+      });
+    }
+
+    if (daysUntilStart > 15) {
+      return jsonResponse({
+        updated: false,
+        reason: 'out_of_range',
+        forecasts: [],
+        message: 'Prévisions disponibles à partir de J-16 avant le départ.',
+      });
+    }
+
+    // Bornage propre dans la fenêtre [aujourd'hui, J+15] si la sortie est en cours ou déborde de J+15.
+    const queryStartDate = daysUntilStart < 0 ? addDaysFromTodayIso(0) : project.start_date;
+    const queryEndDate = daysUntilEnd > 15 ? addDaysFromTodayIso(15) : project.end_date;
+
+    // 3. Résolution des coordonnées GPS (existantes ou géocodage Open-Meteo).
     const adminClient = createClient(supabaseUrl, supabaseServiceKey);
     let latitude: number | null = project.latitude;
     let longitude: number | null = project.longitude;
@@ -134,6 +173,7 @@ Deno.serve(async (req: Request) => {
       if (!project.location_name?.trim()) {
         return jsonResponse({
           updated: false,
+          reason: 'missing_location',
           forecasts: [],
           message: 'Renseignez un lieu sur la sortie pour récupérer la météo locale.',
         });
@@ -142,8 +182,9 @@ Deno.serve(async (req: Request) => {
       if (!coords) {
         return jsonResponse({
           updated: false,
+          reason: 'location_not_found',
           forecasts: [],
-          message: `Lieu « ${project.location_name} » non reconnu par Open-Meteo — précisez la commune ou le massif.`,
+          message: `Lieu « ${project.location_name} » introuvable sur Open-Meteo — précisez la commune ou le massif.`,
         });
       }
       latitude = coords.latitude;
@@ -155,29 +196,14 @@ Deno.serve(async (req: Request) => {
         .eq('id', project.id);
     }
 
-    // Open-Meteo Forecast couvre jusqu'à J+16.
-    const daysUntilStart = diffDaysFromTodayUtc(project.start_date);
-    if (daysUntilStart > 15) {
-      return jsonResponse({
-        updated: false,
-        forecasts: [],
-        message: 'Les prévisions Open-Meteo sont disponibles à partir de 15 jours avant le départ.',
-      });
-    }
-
-    const daysUntilEnd = diffDaysFromTodayUtc(project.end_date);
-    if (daysUntilEnd < -5) {
-      return jsonResponse({
-        updated: false,
-        forecasts: [],
-        message: 'Cette sortie est trop ancienne pour actualiser les prévisions.',
-      });
-    }
-
-    // 3. Appel Open-Meteo Forecast.
+    // 4. Appel Open-Meteo Forecast ajusté à l'altitude du projet (`max_altitude_m`) + `models=best_match`.
     const forecastUrl = new URL('https://api.open-meteo.com/v1/forecast');
     forecastUrl.searchParams.set('latitude', String(latitude));
     forecastUrl.searchParams.set('longitude', String(longitude));
+    forecastUrl.searchParams.set('models', 'best_match');
+    if (project.max_altitude_m !== null && Number.isFinite(project.max_altitude_m)) {
+      forecastUrl.searchParams.set('elevation', String(Math.round(project.max_altitude_m)));
+    }
     forecastUrl.searchParams.set(
       'daily',
       [
@@ -196,13 +222,14 @@ Deno.serve(async (req: Request) => {
       ].join(','),
     );
     forecastUrl.searchParams.set('timezone', 'auto');
-    forecastUrl.searchParams.set('start_date', project.start_date);
-    forecastUrl.searchParams.set('end_date', project.end_date);
+    forecastUrl.searchParams.set('start_date', queryStartDate);
+    forecastUrl.searchParams.set('end_date', queryEndDate);
 
     const weatherRes = await fetch(forecastUrl.toString());
     if (!weatherRes.ok) {
       return jsonResponse({
         updated: false,
+        reason: 'provider_error',
         forecasts: [],
         message: 'Open-Meteo est temporairement indisponible — réessayez dans un instant.',
       });
@@ -213,6 +240,7 @@ Deno.serve(async (req: Request) => {
     if (dates.length === 0) {
       return jsonResponse({
         updated: false,
+        reason: 'empty_forecast',
         forecasts: [],
         message: 'Aucune prévision retournée pour ces dates.',
       });
@@ -242,7 +270,7 @@ Deno.serve(async (req: Request) => {
       fetched_at: fetchedAt,
     }));
 
-    // 4. Écriture via service_role dans `project_weather_forecasts` + horodatage `projects`.
+    // 5. Écriture via service_role dans `project_weather_forecasts` + horodatage `projects`.
     const { data: savedRows, error: upsertErr } = await adminClient
       .from('project_weather_forecasts')
       .upsert(rows, { onConflict: 'project_id,forecast_date' })
@@ -257,10 +285,14 @@ Deno.serve(async (req: Request) => {
       .update({ weather_last_fetched_at: fetchedAt })
       .eq('id', project.id);
 
+    const altitudeSuffix =
+      project.max_altitude_m !== null ? ` (ajustées à ${Math.round(project.max_altitude_m)} m)` : '';
+
     return jsonResponse({
       updated: true,
+      elevationM: weatherJson.elevation ?? project.max_altitude_m,
       forecasts: savedRows ?? rows,
-      message: 'Prévisions météo mises à jour ✓',
+      message: `Prévisions météo mises à jour${altitudeSuffix} ✓`,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Erreur interne météo.';

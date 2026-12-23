@@ -1,6 +1,33 @@
 import type { CategoryIndex } from '@/lib/categories';
 import { rootCategoryId } from '@/lib/categories';
-import type { ProjectItem, ProjectWeatherForecast, WeatherGearRule } from '@/types/models';
+import { diffDays, todayIsoDate } from '@/lib/projectDates';
+import type { Project, ProjectItem, ProjectWeatherForecast, WeatherGearRule } from '@/types/models';
+
+/** Durée de validité du cache météo avant rafraîchissement automatique (3 heures). */
+export const WEATHER_TTL_MS = 3 * 60 * 60 * 1000;
+
+/** Vrai si la sortie chevauche la fenêtre Open-Meteo Forecast (aujourd'hui à J+15 inclus, soit 16 jours). */
+export function isWithinWeatherWindow(startDate: string, endDate: string): boolean {
+  const today = todayIsoDate();
+  const daysUntilStart = diffDays(today, startDate);
+  const daysUntilEnd = diffDays(today, endDate);
+  return daysUntilEnd >= 0 && daysUntilStart <= 15;
+}
+
+/** Indique si la fiche projet doit lancer automatiquement un rafraîchissement météo (cache vide ou > 3 h). */
+export function shouldAutoFetchWeather(
+  project: Pick<Project, 'location_name' | 'start_date' | 'end_date' | 'status' | 'weather_last_fetched_at'>,
+  forecastsCount: number,
+): boolean {
+  if (project.status === 'completed' || project.status === 'cancelled') return false;
+  if (!project.location_name?.trim()) return false;
+  if (!isWithinWeatherWindow(project.start_date, project.end_date)) return false;
+  if (forecastsCount === 0) return true;
+  if (!project.weather_last_fetched_at) return true;
+  const fetchedMs = Date.parse(project.weather_last_fetched_at);
+  if (Number.isNaN(fetchedMs)) return true;
+  return Date.now() - fetchedMs > WEATHER_TTL_MS;
+}
 
 export type WeatherSummary = {
   forecastDate: string | null;
