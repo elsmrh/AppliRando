@@ -1,0 +1,31 @@
+# Secrets & variables locales
+mobile/.env.local
+**/.env*.local
+.env
+
+# Dépendances
+node_modules/
+
+# Expo / Metro / builds
+.expo/
+dist/
+dist-check/
+dist-web-check/
+web-build/
+.metro-health-check*
+
+# Certificats & clés natives
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+
+# Logs & OS
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,18 @@
+{
+  "name": "balise-supabase-tests",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Tests SQL des migrations Balise sur PGlite (Postgres WASM) + génération des types TypeScript",
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs",
+    "gen:types": "node gen-types.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.3.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}
